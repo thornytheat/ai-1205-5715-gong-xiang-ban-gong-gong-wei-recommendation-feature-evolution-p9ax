@@ -1,22 +1,38 @@
-"""Contracts for batch-invariant coworking desk vector packing and padded sequence masks."""
+"""Batch-invariant vector packing contracts."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Sequence
 
 
 @dataclass(frozen=True)
 class DeskFeatureInputRow:
-    """Single candidate coworking desk/team ranking row prior to batch packing."""
+    """One desk candidate row with numeric slots and variable amenity tags."""
 
     row_id: str
     park_id: str
     numeric_features: tuple[float, ...]
-    amenity_tags: tuple[str, ...] = ()
-    slot_mask: tuple[int, ...] = ()
+    amenity_tags: tuple[str, ...]
+    slot_mask: tuple[int, ...]
     oof_conv_prior: float = 0.0
     cold_park_ctr: float = 0.0
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "DeskFeatureInputRow":
+        numeric = tuple(float(v) for v in payload.get("numeric_features", ()))
+        mask = payload.get("slot_mask")
+        if mask is None:
+            mask = tuple(1 for _ in numeric)
+        return cls(
+            row_id=str(payload["row_id"]),
+            park_id=str(payload["park_id"]),
+            numeric_features=numeric,
+            amenity_tags=tuple(str(tag) for tag in payload.get("amenity_tags", ())),
+            slot_mask=tuple(int(m) for m in mask),
+            oof_conv_prior=float(payload.get("oof_conv_prior", 0.0)),
+            cold_park_ctr=float(payload.get("cold_park_ctr", 0.0)),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -29,102 +45,72 @@ class DeskFeatureInputRow:
             "cold_park_ctr": self.cold_park_ctr,
         }
 
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> DeskFeatureInputRow:
-        nums = tuple(float(x) for x in raw.get("numeric_features", ()))
-        raw_mask = raw.get("slot_mask")
-        if raw_mask is None:
-            mask = tuple(1 for _ in nums)
-        else:
-            mask = tuple(1 if int(m) > 0 else 0 for m in raw_mask)
-        return cls(
-            row_id=str(raw["row_id"]),
-            park_id=str(raw["park_id"]),
-            numeric_features=nums,
-            amenity_tags=tuple(str(t) for t in raw.get("amenity_tags", ())),
-            slot_mask=mask,
-            oof_conv_prior=float(raw.get("oof_conv_prior", 0.0)),
-            cold_park_ctr=float(raw.get("cold_park_ctr", 0.0)),
-        )
-
 
 @dataclass(frozen=True)
 class AssembledVectorRow:
-    """Packed dense ranking feature vector for a single candidate row."""
+    """One assembled dense vector with mask metadata."""
 
     row_id: str
     park_id: str
     dense_vector: tuple[float, ...]
-    valid_seq_len: int
-    padded_seq_len: int
+    slot_mask: tuple[int, ...]
     seq_mask: tuple[int, ...]
-    vector_norm: float
+    valid_seq_len: int
+    masked_numeric_mean: float
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "row_id": self.row_id,
+            "park_id": self.park_id,
+            "dense_vector": list(self.dense_vector),
+            "slot_mask": list(self.slot_mask),
+            "seq_mask": list(self.seq_mask),
+            "valid_seq_len": self.valid_seq_len,
+            "masked_numeric_mean": self.masked_numeric_mean,
+        }
 
 
 @dataclass(frozen=True)
-class AssembledBatchPacket:
-    """Complete assembled batch with cache provenance and invariance diagnostics."""
+class VectorPacket:
+    """A packed batch of dense vectors."""
 
     generation_id: str
     generation_hash: str
-    cache_key: str
-    cache_hit: bool
+    rows: tuple[AssembledVectorRow, ...]
     batch_size: int
     padded_seq_len: int
     output_dim: int
-    rows: tuple[AssembledVectorRow, ...] = field(default_factory=tuple)
+    embedding_dim: int
+    cache_hit: bool
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "generation_id": self.generation_id,
             "generation_hash": self.generation_hash,
-            "cache_key": self.cache_key,
-            "cache_hit": self.cache_hit,
+            "rows": [r.to_dict() for r in self.rows],
             "batch_size": self.batch_size,
             "padded_seq_len": self.padded_seq_len,
             "output_dim": self.output_dim,
-            "rows": [r.to_dict() for r in self.rows],
+            "embedding_dim": self.embedding_dim,
+            "cache_hit": self.cache_hit,
         }
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any], cache_hit: bool = True) -> AssembledBatchPacket:
-        rows = tuple(
-            AssembledVectorRow(
-                row_id=str(r["row_id"]),
-                park_id=str(r["park_id"]),
-                dense_vector=tuple(float(v) for v in r["dense_vector"]),
-                valid_seq_len=int(r["valid_seq_len"]),
-                padded_seq_len=int(r["padded_seq_len"]),
-                seq_mask=tuple(int(m) for m in r["seq_mask"]),
-                vector_norm=float(r["vector_norm"]),
-            )
-            for r in raw.get("rows", ())
-        )
-        return cls(
-            generation_id=str(raw["generation_id"]),
-            generation_hash=str(raw["generation_hash"]),
-            cache_key=str(raw["cache_key"]),
-            cache_hit=cache_hit,
-            batch_size=int(raw["batch_size"]),
-            padded_seq_len=int(raw["padded_seq_len"]),
-            output_dim=int(raw["output_dim"]),
-            rows=rows,
-        )
 
 
 @dataclass(frozen=True)
-class BatchInvarianceCheckResult:
-    """Verification report comparing batch=1 vs mixed-length padded batch=N vectors."""
+class BatchParityReport:
+    """Result of comparing singleton and padded-batch assembly."""
 
     passed: bool
+    batch_size: int
     max_abs_diff: float
     tolerance: float
-    checked_rows: int
-    batch_size: int
     reason_code: str
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "passed": self.passed,
+            "batch_size": self.batch_size,
+            "max_abs_diff": self.max_abs_diff,
+            "tolerance": self.tolerance,
+            "reason_code": self.reason_code,
+        }

@@ -1,4 +1,4 @@
-"""Batch-invariant padded sequence pooling and generation-keyed feature packing."""
+"""Deterministic amenity embeddings and mask-locked batch packing."""
 
 from __future__ import annotations
 
@@ -6,271 +6,295 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from cowork_desk_feats.core.hub_sqlite import (
-    CODE_VERSION,
     ReasonCode,
-    canonical_hash,
+    cache_get,
+    cache_mark_stale,
+    cache_put,
+    canonical_json,
     connect_wal,
-    utc_now_iso,
+    ensure_core_schema,
+    sha256_text,
 )
 from cowork_desk_feats.cowork_vector_assembler.contracts import (
-    AssembledBatchPacket,
     AssembledVectorRow,
-    BatchInvarianceCheckResult,
+    BatchParityReport,
     DeskFeatureInputRow,
+    VectorPacket,
 )
+from cowork_desk_feats.hub_schema_vault.contracts import FeatureViewGeneration
+
+_STAGE = "cowork_vector_assembler"
 
 
-def deterministic_amenity_embedding(tag: str, embedding_dim: int = 6, seed: int = 5715) -> list[float]:
-    """Map an amenity tag deterministically onto a unit-scaled vector without global RNG state."""
-    vec: list[float] = []
-    for d in range(embedding_dim):
-        digest = hashlib.sha256(f"{seed}:{tag}:{d}".encode("utf-8")).digest()
-        raw_int = int.from_bytes(digest[:8], "big")
-        val = ((raw_int / float(1 << 64)) * 2.0) - 1.0
-        vec.append(val)
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm > 1e-12:
-        vec = [v / norm for v in vec]
-    return vec
+def deterministic_amenity_embedding(tag: str, embedding_dim: int, seed: int) -> tuple[float, ...]:
+    """Project an amenity tag into a fixed-dimensional deterministic unit vector.
+
+    Each dimension consumes 8 hex characters of SHA256(seed || tag || dim),
+    mapped into [-1, 1]; the resulting vector is L2-normalized.
+    """
+    raw: list[float] = []
+    for dim in range(embedding_dim):
+        digest = hashlib.sha256(f"{seed}||{tag}||{dim}".encode("utf-8")).hexdigest()[:8]
+        mapped = int(digest, 16) / 0xFFFFFFFF
+        raw.append(2.0 * mapped - 1.0)
+    norm = math.sqrt(sum(v * v for v in raw)) or 1.0
+    return tuple(v / norm for v in raw)
 
 
-def _pack_single_row_invariant(
-    row: DeskFeatureInputRow,
-    padded_seq_len: int,
-    max_amenity_seq_len: int,
-    embedding_dim: int,
-    seed: int,
-) -> AssembledVectorRow:
-    """Encode a single row using strictly per-sample masked statistics (batch-invariant)."""
-    # 1. Numeric slots masked strictly by per-row slot_mask
-    masked_nums: list[float] = []
-    valid_num_count = 0
-    masked_num_sum = 0.0
-    for idx, val in enumerate(row.numeric_features):
-        m = row.slot_mask[idx] if idx < len(row.slot_mask) else 1
-        if m > 0 and math.isfinite(val):
-            masked_nums.append(float(val))
-            masked_num_sum += float(val)
-            valid_num_count += 1
-        else:
-            masked_nums.append(0.0)
+class CoworkVectorAssemblerService:
+    """Assemble mask-locked dense vectors invariant to batch composition."""
 
-    masked_num_mean = (masked_num_sum / valid_num_count) if valid_num_count > 0 else 0.0
+    def __init__(
+        self,
+        db_path: str | Path,
+        max_amenity_seq_len: int = 8,
+        embedding_dim: int = 6,
+        seed: int = 5715,
+        batch_parity_tol: float = 1e-6,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.max_amenity_seq_len = int(max_amenity_seq_len)
+        self.embedding_dim = int(embedding_dim)
+        self.seed = int(seed)
+        self.batch_parity_tol = float(batch_parity_tol)
+        with connect_wal(self.db_path) as conn:
+            ensure_core_schema(conn)
 
-    # 2. Variable-length amenity tags truncated to max_amenity_seq_len and padded to padded_seq_len
-    clipped_tags = row.amenity_tags[:max_amenity_seq_len]
-    valid_len = len(clipped_tags)
-    seq_mask = tuple(1 if i < valid_len else 0 for i in range(padded_seq_len))
+    def _embed_tag(self, tag: str) -> tuple[float, ...]:
+        return deterministic_amenity_embedding(tag, self.embedding_dim, self.seed)
 
-    pooled_embed = [0.0] * embedding_dim
-    for i in range(padded_seq_len):
-        if seq_mask[i] == 0:
-            continue
-        emb = deterministic_amenity_embedding(clipped_tags[i], embedding_dim=embedding_dim, seed=seed)
-        for d in range(embedding_dim):
-            pooled_embed[d] += emb[d]
+    def _assemble_rows(
+        self,
+        rows: Sequence[DeskFeatureInputRow],
+        padded_seq_len: int,
+    ) -> tuple[AssembledVectorRow, ...]:
+        assembled: list[AssembledVectorRow] = []
+        for row in rows:
+            masked_numeric = tuple(
+                float(value) if mask else 0.0
+                for value, mask in zip(row.numeric_features, row.slot_mask)
+            )
+            active_masks = [m for m in row.slot_mask if m]
+            masked_mean = (
+                sum(v for v, m in zip(row.numeric_features, row.slot_mask) if m)
+                / len(active_masks)
+                if active_masks
+                else 0.0
+            )
 
-    if valid_len > 0:
-        pooled_embed = [x / valid_len for x in pooled_embed]
+            effective_tags = row.amenity_tags[: self.max_amenity_seq_len]
+            valid_len = len(effective_tags)
+            pooled = [0.0] * self.embedding_dim
+            for tag in effective_tags:
+                embedding = self._embed_tag(tag)
+                for dim, value in enumerate(embedding):
+                    pooled[dim] += value
+            if valid_len > 0:
+                pooled = [value / valid_len for value in pooled]
 
-    # 3. Combine masked numeric slots + summary + OOF prior + cold-park CTR + pooled amenity vector
-    dense = (
-        masked_nums
-        + [masked_num_mean, float(row.oof_conv_prior), float(row.cold_park_ctr)]
-        + pooled_embed
-    )
-    rounded_dense = tuple(round(x, 12) for x in dense)
-    vec_norm = math.sqrt(sum(x * x for x in rounded_dense))
-
-    return AssembledVectorRow(
-        row_id=row.row_id,
-        park_id=row.park_id,
-        dense_vector=rounded_dense,
-        valid_seq_len=valid_len,
-        padded_seq_len=padded_seq_len,
-        seq_mask=seq_mask,
-        vector_norm=round(vec_norm, 10),
-    )
-
-
-def build_assembler_cache_key(
-    generation_id: str,
-    generation_hash: str,
-    config_hash: str,
-    upstream_digest: str,
-) -> str:
-    return canonical_hash(
-        {
-            "stage": "cowork_vector_assembler",
-            "code_version": CODE_VERSION,
-            "generation_id": generation_id,
-            "generation_hash": generation_hash,
-            "config_hash": config_hash,
-            "upstream_digest": upstream_digest,
-        }
-    )
-
-
-def assemble_batch_vectors(
-    db_path: str | Path | None,
-    rows: Sequence[DeskFeatureInputRow],
-    generation_id: str,
-    generation_hash: str,
-    max_amenity_seq_len: int = 8,
-    embedding_dim: int = 6,
-    seed: int = 5715,
-    use_cache: bool = True,
-) -> AssembledBatchPacket:
-    """Assemble a batch of ranking rows into padded dense vectors with generation cache guard."""
-    config_hash = canonical_hash(
-        {
-            "max_amenity_seq_len": max_amenity_seq_len,
-            "embedding_dim": embedding_dim,
-            "seed": seed,
-        }
-    )
-    upstream_digest = canonical_hash([r.to_dict() for r in rows])
-    cache_key = build_assembler_cache_key(
-        generation_id=generation_id,
-        generation_hash=generation_hash,
-        config_hash=config_hash,
-        upstream_digest=upstream_digest,
-    )
-
-    if use_cache:
-        with connect_wal(db_path) as conn:
-            cached = conn.execute(
-                """
-                SELECT payload_json, generation_hash, status
-                FROM stage_cache_entries
-                WHERE stage_name = 'cowork_vector_assembler' AND cache_key = ?
-                """,
-                (cache_key,),
-            ).fetchone()
-        if (
-            cached is not None
-            and cached["status"] == "valid"
-            and cached["generation_hash"] == generation_hash
-        ):
-            return AssembledBatchPacket.from_dict(json.loads(cached["payload_json"]), cache_hit=True)
-
-    # Dynamic padded sequence length across batch (at least 1, capped at max_amenity_seq_len)
-    if rows:
-        longest_in_batch = max(min(len(r.amenity_tags), max_amenity_seq_len) for r in rows)
-        padded_seq_len = max(1, longest_in_batch)
-    else:
-        padded_seq_len = 1
-
-    packed_rows = tuple(
-        _pack_single_row_invariant(
-            row=row,
-            padded_seq_len=padded_seq_len,
-            max_amenity_seq_len=max_amenity_seq_len,
-            embedding_dim=embedding_dim,
-            seed=seed,
-        )
-        for row in rows
-    )
-    out_dim = len(packed_rows[0].dense_vector) if packed_rows else (3 + embedding_dim)
-
-    packet = AssembledBatchPacket(
-        generation_id=generation_id,
-        generation_hash=generation_hash,
-        cache_key=cache_key,
-        cache_hit=False,
-        batch_size=len(packed_rows),
-        padded_seq_len=padded_seq_len,
-        output_dim=out_dim,
-        rows=packed_rows,
-    )
-
-    if use_cache:
-        now = utc_now_iso()
-        payload = json.dumps(packet.to_dict(), sort_keys=True, ensure_ascii=False)
-        with connect_wal(db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO stage_cache_entries (
-                        stage_name, cache_key, generation_id, generation_hash,
-                        config_hash, payload_json, status, updated_at
-                    ) VALUES ('cowork_vector_assembler', ?, ?, ?, ?, ?, 'valid', ?)
-                    ON CONFLICT(stage_name, cache_key) DO UPDATE SET
-                        generation_id = excluded.generation_id,
-                        generation_hash = excluded.generation_hash,
-                        config_hash = excluded.config_hash,
-                        payload_json = excluded.payload_json,
-                        status = 'valid',
-                        updated_at = excluded.updated_at
-                    """,
-                    (cache_key, generation_id, generation_hash, config_hash, payload, now),
+            seq_mask = tuple(1 if i < valid_len else 0 for i in range(padded_seq_len))
+            dense = (
+                masked_numeric
+                + (masked_mean, row.oof_conv_prior, row.cold_park_ctr)
+                + tuple(pooled)
+            )
+            assembled.append(
+                AssembledVectorRow(
+                    row_id=row.row_id,
+                    park_id=row.park_id,
+                    dense_vector=dense,
+                    slot_mask=tuple(row.slot_mask),
+                    seq_mask=seq_mask,
+                    valid_seq_len=valid_len,
+                    masked_numeric_mean=masked_mean,
                 )
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
+            )
+        return tuple(assembled)
 
-    return packet
+    @staticmethod
+    def _padded_len(rows: Sequence[DeskFeatureInputRow], max_seq_len: int) -> int:
+        if not rows:
+            return 0
+        return min(
+            max_seq_len,
+            max(min(len(row.amenity_tags), max_seq_len) for row in rows),
+        )
 
+    def _generation_parts(
+        self,
+        generation: FeatureViewGeneration | None,
+        generation_id: str | None,
+        generation_hash: str | None,
+    ) -> tuple[str, str]:
+        if generation is not None:
+            return generation.generation_id, generation.resolved_hash()
+        return generation_id or "unscoped", generation_hash or "unscoped"
 
-def verify_batch_vs_singleton_invariance(
-    db_path: str | Path | None,
-    rows: Sequence[DeskFeatureInputRow],
-    generation_id: str,
-    generation_hash: str,
-    max_amenity_seq_len: int = 8,
-    embedding_dim: int = 6,
-    seed: int = 5715,
-    tolerance: float = 1e-6,
-) -> BatchInvarianceCheckResult:
-    """Compare batch=1 inference vectors against mixed-length batched vectors."""
-    batched = assemble_batch_vectors(
-        db_path=db_path,
-        rows=rows,
-        generation_id=generation_id,
-        generation_hash=generation_hash,
-        max_amenity_seq_len=max_amenity_seq_len,
-        embedding_dim=embedding_dim,
-        seed=seed,
-        use_cache=False,
-    )
+    def _cache_key(
+        self,
+        rows: Sequence[DeskFeatureInputRow],
+        generation_hash: str,
+    ) -> str:
+        return sha256_text(
+            canonical_json(
+                {
+                    "rows": [r.to_dict() for r in rows],
+                    "embedding_dim": self.embedding_dim,
+                    "max_amenity_seq_len": self.max_amenity_seq_len,
+                    "seed": self.seed,
+                    "generation_hash": generation_hash,
+                }
+            )
+        )
 
-    max_diff = 0.0
-    for idx, row in enumerate(rows):
-        singleton = assemble_batch_vectors(
-            db_path=db_path,
-            rows=[row],
+    def assemble_batch(
+        self,
+        rows: Sequence[DeskFeatureInputRow] | Sequence[dict[str, Any]],
+        generation: FeatureViewGeneration | None = None,
+        generation_id: str | None = None,
+        generation_hash: str | None = None,
+        use_cache: bool = False,
+    ) -> VectorPacket:
+        input_rows = [
+            r if isinstance(r, DeskFeatureInputRow) else DeskFeatureInputRow.from_dict(r)
+            for r in rows
+        ]
+        gen_id, gen_hash = self._generation_parts(generation, generation_id, generation_hash)
+        if not input_rows:
+            return VectorPacket(
+                generation_id=gen_id,
+                generation_hash=gen_hash,
+                rows=(),
+                batch_size=0,
+                padded_seq_len=0,
+                output_dim=0,
+                embedding_dim=self.embedding_dim,
+                cache_hit=False,
+            )
+
+        cache_key = self._cache_key(input_rows, gen_hash)
+        config_hash = canonical_json(
+            {
+                "embedding_dim": self.embedding_dim,
+                "max_amenity_seq_len": self.max_amenity_seq_len,
+                "seed": self.seed,
+                "batch_parity_tol": self.batch_parity_tol,
+            }
+        )
+        if use_cache:
+            with connect_wal(self.db_path) as conn:
+                cached = cache_get(conn, _STAGE, cache_key)
+            if cached is not None and cached["status"] == "valid":
+                return _packet_from_payload(json.loads(cached["payload_json"]), cache_hit=True)
+
+        padded_len = self._padded_len(input_rows, self.max_amenity_seq_len)
+        assembled = self._assemble_rows(input_rows, padded_len)
+        numeric_dim = len(input_rows[0].numeric_features)
+        output_dim = numeric_dim + 3 + self.embedding_dim
+        packet = VectorPacket(
+            generation_id=gen_id,
+            generation_hash=gen_hash,
+            rows=assembled,
+            batch_size=len(input_rows),
+            padded_seq_len=padded_len,
+            output_dim=output_dim,
+            embedding_dim=self.embedding_dim,
+            cache_hit=False,
+        )
+        if use_cache:
+            with connect_wal(self.db_path) as conn:
+                cache_put(
+                    conn,
+                    _STAGE,
+                    cache_key,
+                    gen_id,
+                    gen_hash,
+                    config_hash,
+                    json.dumps(packet.to_dict(), ensure_ascii=False, sort_keys=True),
+                )
+        return packet
+
+    def check_batch_invariance(
+        self,
+        rows: Sequence[DeskFeatureInputRow] | Sequence[dict[str, Any]],
+        generation: FeatureViewGeneration | None = None,
+        generation_id: str | None = None,
+        generation_hash: str | None = None,
+    ) -> BatchParityReport:
+        input_rows = [
+            r if isinstance(r, DeskFeatureInputRow) else DeskFeatureInputRow.from_dict(r)
+            for r in rows
+        ]
+        if not input_rows:
+            return BatchParityReport(
+                passed=True,
+                batch_size=0,
+                max_abs_diff=0.0,
+                tolerance=self.batch_parity_tol,
+                reason_code=ReasonCode.BATCH_INVARIANCE_VERIFIED,
+            )
+        singleton_vectors: dict[str, tuple[float, ...]] = {}
+        for row in input_rows:
+            packet = self.assemble_batch(
+                [row],
+                generation=generation,
+                generation_id=generation_id,
+                generation_hash=generation_hash,
+                use_cache=False,
+            )
+            singleton_vectors[row.row_id] = packet.rows[0].dense_vector
+
+        padded_packet = self.assemble_batch(
+            input_rows,
+            generation=generation,
             generation_id=generation_id,
             generation_hash=generation_hash,
-            max_amenity_seq_len=max_amenity_seq_len,
-            embedding_dim=embedding_dim,
-            seed=seed,
             use_cache=False,
         )
-        vec_single = singleton.rows[0].dense_vector
-        vec_batch = batched.rows[idx].dense_vector
-        if len(vec_single) != len(vec_batch):
-            return BatchInvarianceCheckResult(
-                passed=False,
-                max_abs_diff=float("inf"),
-                tolerance=tolerance,
-                checked_rows=len(rows),
-                batch_size=len(rows),
-                reason_code="BATCH_DIM_MISMATCH",
+        max_diff = 0.0
+        for assembled in padded_packet.rows:
+            reference = singleton_vectors[assembled.row_id]
+            max_diff = max(
+                max_diff,
+                max(abs(a - b) for a, b in zip(assembled.dense_vector, reference)),
             )
-        for a, b in zip(vec_single, vec_batch):
-            max_diff = max(max_diff, abs(a - b))
+        passed = max_diff < self.batch_parity_tol
+        return BatchParityReport(
+            passed=passed,
+            batch_size=len(input_rows),
+            max_abs_diff=max_diff,
+            tolerance=self.batch_parity_tol,
+            reason_code=ReasonCode.BATCH_INVARIANCE_VERIFIED if passed else "BATCH_INVARIANCE_FAILED",
+        )
 
-    passed = max_diff < tolerance
-    return BatchInvarianceCheckResult(
-        passed=passed,
-        max_abs_diff=round(max_diff, 14),
-        tolerance=tolerance,
-        checked_rows=len(rows),
-        batch_size=len(rows),
-        reason_code=ReasonCode.BATCH_INVARIANCE_VERIFIED if passed else "BATCH_PARITY_DRIFT",
+    def invalidate_cache(self, active_generation_hash: str) -> int:
+        with connect_wal(self.db_path) as conn:
+            return cache_mark_stale(conn, active_generation_hash)
+
+
+def _packet_from_payload(payload: dict[str, Any], cache_hit: bool) -> VectorPacket:
+    rows = tuple(
+        AssembledVectorRow(
+            row_id=item["row_id"],
+            park_id=item["park_id"],
+            dense_vector=tuple(item["dense_vector"]),
+            slot_mask=tuple(item["slot_mask"]),
+            seq_mask=tuple(item["seq_mask"]),
+            valid_seq_len=int(item["valid_seq_len"]),
+            masked_numeric_mean=float(item["masked_numeric_mean"]),
+        )
+        for item in payload["rows"]
+    )
+    return VectorPacket(
+        generation_id=payload["generation_id"],
+        generation_hash=payload["generation_hash"],
+        rows=rows,
+        batch_size=int(payload["batch_size"]),
+        padded_seq_len=int(payload["padded_seq_len"]),
+        output_dim=int(payload["output_dim"]),
+        embedding_dim=int(payload["embedding_dim"]),
+        cache_hit=cache_hit,
     )

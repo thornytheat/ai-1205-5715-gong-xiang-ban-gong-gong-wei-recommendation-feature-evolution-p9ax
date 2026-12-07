@@ -1,15 +1,10 @@
-"""Cross-module feature evolution audit ledger subpackage."""
+"""Public surface of the desk feature audit ledger."""
 
-from cowork_desk_feats.desk_feat_audit.contracts import (
-    AuditReceiptRecord,
-    GenerationReconciliationReport,
-    StageCacheAuditStatus,
-)
-from cowork_desk_feats.desk_feat_audit.service import DeskFeatAuditService
+from cowork_desk_feats.desk_feat_audit.contracts import AuditReceipt, ReconciliationReport
+from cowork_desk_feats.desk_feat_audit.feat_audit import DeskFeatAuditService
 
 __all__ = [
-    "AuditReceiptRecord",
+    "AuditReceipt",
     "DeskFeatAuditService",
-    "GenerationReconciliationReport",
-    "StageCacheAuditStatus",
+    "ReconciliationReport",
 ]

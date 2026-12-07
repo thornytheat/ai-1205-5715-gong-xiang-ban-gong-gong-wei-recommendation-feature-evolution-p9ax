@@ -1,17 +1,15 @@
-"""Amenity PSI drift detector and safe degenerate-bucket evaluation subpackage."""
+"""Public surface of the amenity PSI drift detector."""
 
+from cowork_desk_feats.amenity_psi_detector.amenity_psi import AmenityPSIDetectorService
 from cowork_desk_feats.amenity_psi_detector.contracts import (
-    AmenityDriftSummary,
-    AmenityPSIBucketDetail,
-    AmenityPSIResult,
-    SliceMetricReport,
+    DriftSummary,
+    PSIResult,
+    SliceEvaluation,
 )
-from cowork_desk_feats.amenity_psi_detector.service import AmenityPSIDetectorService
 
 __all__ = [
-    "AmenityDriftSummary",
-    "AmenityPSIBucketDetail",
     "AmenityPSIDetectorService",
-    "AmenityPSIResult",
-    "SliceMetricReport",
+    "DriftSummary",
+    "PSIResult",
+    "SliceEvaluation",
 ]

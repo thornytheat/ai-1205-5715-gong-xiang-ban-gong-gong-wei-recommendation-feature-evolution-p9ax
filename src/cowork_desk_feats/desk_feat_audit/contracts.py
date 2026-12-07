@@ -1,14 +1,14 @@
-"""Contracts for cross-module feature generation audit ledger and reconciliation."""
+"""Audit receipt and reconciliation contracts."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Sequence
 
 
 @dataclass(frozen=True)
-class AuditReceiptRecord:
-    """Persisted audit event capturing generation switches, invalidations, or fallback verdicts."""
+class AuditReceipt:
+    """One persisted audit event."""
 
     receipt_id: str
     event_type: str
@@ -29,37 +29,25 @@ class AuditReceiptRecord:
             "generation_hash": self.generation_hash,
             "reason_code": self.reason_code,
             "affected_stages": list(self.affected_stages),
-            "details": dict(self.details),
+            "details": self.details,
             "created_at": self.created_at,
         }
 
 
 @dataclass(frozen=True)
-class StageCacheAuditStatus:
-    """Cache consistency breakdown for a single downstream stage."""
-
-    stage_name: str
-    valid_current_count: int
-    valid_obsolete_count: int
-    stale_count: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class GenerationReconciliationReport:
-    """Cross-module reconciliation verifying all active caches match the active generation."""
+class ReconciliationReport:
+    """Cross-stage cache consistency report against the active generation."""
 
     view_family: str
     active_generation_id: str | None
     active_generation_hash: str | None
-    optimistic_ver: int
-    is_consistent: bool
+    optimistic_ver: int | None
+    total_cache_entries: int
     obsolete_valid_entries: int
-    total_audit_events: int
-    stage_statuses: tuple[StageCacheAuditStatus, ...] = field(default_factory=tuple)
-    reason_code: str = "GENERATION_RECONCILED"
+    stale_entries: int
+    is_consistent: bool
+    reason_code: str
+    repaired: bool
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,9 +55,10 @@ class GenerationReconciliationReport:
             "active_generation_id": self.active_generation_id,
             "active_generation_hash": self.active_generation_hash,
             "optimistic_ver": self.optimistic_ver,
-            "is_consistent": self.is_consistent,
+            "total_cache_entries": self.total_cache_entries,
             "obsolete_valid_entries": self.obsolete_valid_entries,
-            "total_audit_events": self.total_audit_events,
-            "stage_statuses": [s.to_dict() for s in self.stage_statuses],
+            "stale_entries": self.stale_entries,
+            "is_consistent": self.is_consistent,
             "reason_code": self.reason_code,
+            "repaired": self.repaired,
         }

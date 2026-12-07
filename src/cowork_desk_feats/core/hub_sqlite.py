@@ -1,22 +1,29 @@
-"""SQLite WAL persistence, writable temp-dir fallback, atomic JSON, and canonical hashing."""
+"""SQLite WAL primitives, reason codes, errors, canonical hashing, and cache helpers.
+
+This module is the single shared persistence dependency for every feature
+subpackage. It deliberately keeps zero third-party runtime dependencies.
+"""
 
 from __future__ import annotations
 
-import errno
+import contextlib
 import hashlib
 import json
 import os
 import sqlite3
 import tempfile
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 CODE_VERSION = "0.1.0"
 
+_DEFAULT_POLICY_PATH = Path(__file__).resolve().parents[3] / "configs" / "cowork_feature_policy.json"
+
 
 class ReasonCode:
+    """Stable string reason codes shared across every guard and stage."""
+
     OK = "OK"
     EFFECTIVE_WINDOW_OVERLAP = "EFFECTIVE_WINDOW_OVERLAP"
     STALE_VERSION_CONFLICT = "STALE_VERSION_CONFLICT"
@@ -36,176 +43,173 @@ class ReasonCode:
     GENERATION_RECONCILED = "GENERATION_RECONCILED"
 
 
-class CoworkFeatureError(RuntimeError):
-    """Base structured exception carrying an explicit diagnostic reason code."""
+class CoworkFeatureError(Exception):
+    """Base error carrying a stable reason code."""
 
-    def __init__(self, message: str, reason_code: str = "INTERNAL_ERROR") -> None:
+    reason_code = ReasonCode.OK
+
+    def __init__(self, message: str, reason_code: str | None = None) -> None:
         super().__init__(message)
-        self.reason_code = reason_code
-
-
-class StaleGenerationError(CoworkFeatureError):
-    """Raised when an optimistic version check fails during SQLite WAL commit."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, ReasonCode.STALE_VERSION_CONFLICT)
+        if reason_code is not None:
+            self.reason_code = reason_code
 
 
 class WindowOverlapError(CoworkFeatureError):
-    """Raised when feature-view half-open effective windows overlap."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, ReasonCode.EFFECTIVE_WINDOW_OVERLAP)
+    reason_code = ReasonCode.EFFECTIVE_WINDOW_OVERLAP
 
 
-class SchemaBridgeError(CoworkFeatureError):
-    """Raised when cross-generation slot bridging fails contract validation."""
-
-    def __init__(self, message: str) -> None:
-        super().__init__(message, ReasonCode.BRIDGE_SLOT_MISSING)
+class StaleGenerationError(CoworkFeatureError):
+    reason_code = ReasonCode.STALE_VERSION_CONFLICT
 
 
 class CycleDependencyError(CoworkFeatureError):
-    """Raised when feature-view parent lineage or cache dependency forms a cycle."""
+    reason_code = ReasonCode.SCHEMA_CYCLE_DETECTED
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message, ReasonCode.SCHEMA_CYCLE_DETECTED)
+
+class BridgeSlotError(CoworkFeatureError):
+    reason_code = ReasonCode.BRIDGE_SLOT_MISSING
 
 
 class LeakageGuardError(CoworkFeatureError):
-    """Raised when strict OOF / temporal leakage checks reject contaminated inputs."""
-
-    def __init__(self, message: str, reason_code: str = ReasonCode.FUTURE_BOOKING_LEAKAGE) -> None:
-        super().__init__(message, reason_code)
+    reason_code = ReasonCode.FUTURE_BOOKING_LEAKAGE
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Return an RFC3339 UTC timestamp with second precision and Z suffix."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def canonical_hash(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+def canonical_json(payload: Any) -> str:
+    """Deterministic JSON encoding used for hashing and cache keys."""
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _is_dir_writable(directory: Path) -> bool:
+def sha256_text(*parts: Any) -> str:
+    """SHA256 over the canonical concatenation of the given parts."""
+    joined = "||".join(str(part) for part in parts)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def generation_fingerprint(code_version: str, generation_payload: Any) -> str:
+    """generation_hash = SHA256(code_version || canonical_json(generation))."""
+    return sha256_text(code_version, canonical_json(generation_payload))
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Probe whether a directory supports creating new files."""
+    probe = path / f".cowork_write_probe_{os.getpid()}"
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        fd, probe = tempfile.mkstemp(prefix=".cowork_probe_", dir=str(directory))
-        os.close(fd)
-        os.unlink(probe)
-        return True
-    except OSError as exc:
-        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
-            return False
+        probe.write_bytes(b"")
+    except OSError:
         return False
+    try:
+        probe.unlink()
+    except OSError:
+        pass
+    return True
 
 
-def resolve_writable_db_path(requested_path: str | Path | None = None) -> Path:
-    """Resolve a writable SQLite path, falling back to temp dir if target is read-only."""
-    if requested_path is None:
-        env_path = os.environ.get("COWORK_DB_PATH")
-        candidate = Path(env_path) if env_path else Path("cowork_feats.sqlite")
-    else:
-        candidate = Path(requested_path)
-
-    if _is_dir_writable(candidate.parent):
-        return candidate
-
+def resolve_writable_db_path(db_path: str | Path | None) -> Path:
+    """Resolve a SQLite path, falling back to a temp dir on read-only mounts."""
+    if db_path is None:
+        db_path = Path(
+            os.environ.get("COWORK_DB_PATH")
+            or (Path(tempfile.gettempdir()) / "cowork_desk_feats" / "cowork_feats.sqlite")
+        )
+    path = Path(db_path)
+    parent = path.parent if str(path.parent) not in ("", ".") else Path.cwd()
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    if _is_dir_writable(parent):
+        return path
     fallback_dir = Path(tempfile.gettempdir()) / "cowork_desk_feats"
     fallback_dir.mkdir(parents=True, exist_ok=True)
-    return fallback_dir / candidate.name
-
-
-def write_json_atomic(target_path: str | Path, payload: Any) -> Path:
-    """Write JSON atomically via temp file + os.replace with read-only fallback."""
-    dest = Path(target_path)
-    if not _is_dir_writable(dest.parent):
-        fallback_dir = Path(tempfile.gettempdir()) / "cowork_desk_feats"
-        fallback_dir.mkdir(parents=True, exist_ok=True)
-        dest = fallback_dir / dest.name
-
-    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(dest.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, dest)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-    return dest
+    return fallback_dir / path.name
 
 
 def load_policy(policy_path: str | Path | None = None) -> dict[str, Any]:
-    """Load policy configuration JSON with safe defaults."""
-    defaults: dict[str, Any] = {
-        "policy_version": "2026.12.1",
-        "code_version": CODE_VERSION,
-        "seed": 5715,
-        "view_family": "cowork_desk_rank",
-        "welford_eps": 1e-8,
-        "zero_variance_threshold": 1e-12,
-        "oof_num_folds": 5,
-        "oof_smoothing_weight": 8.0,
-        "psi_eps_floor": 1e-6,
-        "psi_warn_threshold": 0.15,
-        "psi_alert_threshold": 0.25,
-        "cold_start": {
-            "min_warm_bookings": 12,
-            "temperature": 1.65,
-            "ood_z_threshold": 4.25,
-            "min_calibrated_confidence": 0.35,
-            "top_k_anchors": 3,
-        },
-        "vector_assembler": {
-            "max_amenity_seq_len": 8,
-            "batch_parity_tol": 1e-6,
-            "embedding_dim": 6,
-        },
-    }
-    candidate = Path(policy_path) if policy_path else Path(
-        os.environ.get("COWORK_POLICY_PATH", "configs/cowork_feature_policy.json")
-    )
-    if candidate.is_file():
-        loaded = json.loads(candidate.read_text(encoding="utf-8"))
-        for key, val in loaded.items():
-            if isinstance(val, dict) and isinstance(defaults.get(key), dict):
-                merged = dict(defaults[key])
-                merged.update(val)
-                defaults[key] = merged
-            else:
-                defaults[key] = val
-    return defaults
+    """Load the feature policy JSON, honoring COWORK_POLICY_PATH as a fallback."""
+    candidates: Sequence[Path]
+    if policy_path is not None:
+        candidates = (Path(policy_path),)
+    elif os.environ.get("COWORK_POLICY_PATH"):
+        candidates = (Path(os.environ["COWORK_POLICY_PATH"]),)
+    else:
+        candidates = (_DEFAULT_POLICY_PATH,)
+    for candidate in candidates:
+        if candidate.is_file():
+            return json.loads(candidate.read_text(encoding="utf-8"))
+    return {}
 
 
-def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create WAL-mode SQLite schema tables idempotently."""
+def connect_wal(db_path: str | Path) -> sqlite3.Connection:
+    """Open a SQLite connection with WAL journaling and safe pragmas."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
+@contextlib.contextmanager
+def immediate_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Context manager wrapping BEGIN IMMEDIATE ... COMMIT/ROLLBACK."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def atomic_write_json(path: str | Path, payload: Any) -> Path:
+    """Atomically write JSON via a sibling temp file and os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return target
+
+
+def ensure_core_schema(conn: sqlite3.Connection) -> None:
+    """Create the shared tables used by the vault, stage caches, and audit."""
     conn.executescript(
         """
-        CREATE TABLE IF NOT EXISTS feature_view_generations (
-            view_family TEXT NOT NULL,
-            generation_id TEXT NOT NULL,
-            schema_version INTEGER NOT NULL,
-            effective_from TEXT NOT NULL,
-            effective_until TEXT,
-            parent_generation_id TEXT,
-            generation_hash TEXT NOT NULL,
-            spec_json TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'registered',
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (view_family, generation_id)
-        );
-
         CREATE TABLE IF NOT EXISTS active_view_pointer (
             view_family TEXT PRIMARY KEY,
             active_generation_id TEXT NOT NULL,
             generation_hash TEXT NOT NULL,
             optimistic_ver INTEGER NOT NULL,
             updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS view_generations (
+            generation_id TEXT PRIMARY KEY,
+            view_family TEXT NOT NULL,
+            schema_version INTEGER NOT NULL,
+            effective_from TEXT NOT NULL,
+            effective_until TEXT,
+            parent_generation_id TEXT,
+            generation_hash TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS stage_cache_entries (
@@ -221,7 +225,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS audit_receipts (
-            receipt_id TEXT PRIMARY KEY,
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            receipt_id TEXT NOT NULL UNIQUE,
             event_type TEXT NOT NULL,
             view_family TEXT NOT NULL,
             generation_id TEXT NOT NULL,
@@ -231,21 +236,146 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             details_json TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_family_created
+            ON audit_receipts (view_family, seq DESC);
+        CREATE INDEX IF NOT EXISTS idx_cache_generation
+            ON stage_cache_entries (generation_hash, status);
+        CREATE INDEX IF NOT EXISTS idx_generations_family
+            ON view_generations (view_family);
         """
+    )
+    # Migrate pre-sequence audit tables so insertion order stays monotonic.
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(audit_receipts)").fetchall()
+    }
+    if columns and "seq" not in columns:
+        conn.execute("ALTER TABLE audit_receipts RENAME TO audit_receipts_legacy")
+        conn.executescript(
+            """
+            CREATE TABLE audit_receipts (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                receipt_id TEXT NOT NULL UNIQUE,
+                event_type TEXT NOT NULL,
+                view_family TEXT NOT NULL,
+                generation_id TEXT NOT NULL,
+                generation_hash TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                affected_stages_json TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO audit_receipts
+                (receipt_id, event_type, view_family, generation_id,
+                 generation_hash, reason_code, affected_stages_json,
+                 details_json, created_at)
+            SELECT receipt_id, event_type, view_family, generation_id,
+                   generation_hash, reason_code, affected_stages_json,
+                   details_json, created_at
+            FROM audit_receipts_legacy;
+            DROP TABLE audit_receipts_legacy;
+            CREATE INDEX IF NOT EXISTS idx_audit_family_created
+                ON audit_receipts (view_family, seq DESC);
+            """
+        )
+
+
+def cache_get(
+    conn: sqlite3.Connection,
+    stage_name: str,
+    cache_key: str,
+) -> dict[str, Any] | None:
+    """Return a valid cached payload row or None."""
+    row = conn.execute(
+        """
+        SELECT generation_id, generation_hash, config_hash, payload_json, status, updated_at
+        FROM stage_cache_entries
+        WHERE stage_name = ? AND cache_key = ?
+        """,
+        (stage_name, cache_key),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "generation_id": row["generation_id"],
+        "generation_hash": row["generation_hash"],
+        "config_hash": row["config_hash"],
+        "payload_json": row["payload_json"],
+        "status": row["status"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def cache_put(
+    conn: sqlite3.Connection,
+    stage_name: str,
+    cache_key: str,
+    generation_id: str,
+    generation_hash: str,
+    config_hash: str,
+    payload_json: str,
+) -> None:
+    """Upsert a valid cache entry."""
+    conn.execute(
+        """
+        INSERT INTO stage_cache_entries
+            (stage_name, cache_key, generation_id, generation_hash,
+             config_hash, payload_json, status, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'valid', ?)
+        ON CONFLICT(stage_name, cache_key) DO UPDATE SET
+            generation_id = excluded.generation_id,
+            generation_hash = excluded.generation_hash,
+            config_hash = excluded.config_hash,
+            payload_json = excluded.payload_json,
+            status = 'valid',
+            updated_at = excluded.updated_at
+        """,
+        (
+            stage_name,
+            cache_key,
+            generation_id,
+            generation_hash,
+            config_hash,
+            payload_json,
+            utc_now_iso(),
+        ),
     )
 
 
-@contextmanager
-def connect_wal(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
-    """Open a SQLite connection configured with WAL journaling and ensured schema."""
-    resolved = resolve_writable_db_path(db_path)
-    conn = sqlite3.connect(str(resolved), timeout=10.0, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        ensure_schema(conn)
-        yield conn
-    finally:
-        conn.close()
+def cache_mark_stale(conn: sqlite3.Connection, active_generation_hash: str) -> int:
+    """Mark every valid entry whose generation_hash differs from the active one stale."""
+    cur = conn.execute(
+        """
+        UPDATE stage_cache_entries
+        SET status = 'stale', updated_at = ?
+        WHERE status = 'valid' AND generation_hash != ?
+        """,
+        (utc_now_iso(), active_generation_hash),
+    )
+    return int(cur.rowcount or 0)
+
+
+def cache_list_entries(conn: sqlite3.Connection, stage_name: str | None = None) -> list[dict[str, Any]]:
+    """List cache entries (optionally restricted to one stage)."""
+    if stage_name is None:
+        rows = conn.execute(
+            """
+            SELECT stage_name, cache_key, generation_id, generation_hash,
+                   config_hash, payload_json, status, updated_at
+            FROM stage_cache_entries
+            ORDER BY stage_name, updated_at DESC
+            """
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT stage_name, cache_key, generation_id, generation_hash,
+                   config_hash, payload_json, status, updated_at
+            FROM stage_cache_entries
+            WHERE stage_name = ?
+            ORDER BY updated_at DESC
+            """,
+            (stage_name,),
+        ).fetchall()
+    return [dict(row) for row in rows]

@@ -1,200 +1,245 @@
-"""Safe PSI drift calculation and zero-sample / all-negative bucket ranking metrics."""
+"""PSI/JS drift detection and degenerate-safe slice evaluation."""
 
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
-from cowork_desk_feats.amenity_psi_detector.contracts import (
-    AmenityPSIBucketDetail,
-    AmenityPSIResult,
-    SliceMetricReport,
-)
 from cowork_desk_feats.core.hub_sqlite import ReasonCode
+from cowork_desk_feats.amenity_psi_detector.contracts import (
+    DriftSummary,
+    PSIResult,
+    SliceEvaluation,
+)
 
 
-def _normalize_distribution(weights: Sequence[float], eps_floor: float) -> list[float] | None:
-    if not weights:
+def _safe_distribution(buckets: Sequence[float], eps_floor: float) -> list[float] | None:
+    """Floor-clip and renormalize; return None for empty/all-zero distributions."""
+    if not buckets or sum(float(b) for b in buckets) <= 0.0:
         return None
-    total = sum(max(0.0, float(w)) for w in weights)
-    if total <= 0.0:
-        return None
-    probs = [max(max(0.0, float(w)) / total, eps_floor) for w in weights]
-    renorm = sum(probs)
-    return [p / renorm for p in probs]
+    floored = [max(float(b), eps_floor) for b in buckets]
+    total = sum(floored)
+    return [b / total for b in floored]
 
 
-def compute_safe_psi(
-    feature_name: str,
-    baseline_weights: Sequence[float],
-    current_weights: Sequence[float],
-    eps_floor: float = 1e-6,
-    warn_threshold: float = 0.15,
-    alert_threshold: float = 0.25,
-) -> AmenityPSIResult:
-    """Compute PSI and Jensen-Shannon divergence with zero-sum / empty bucket safety."""
-    if not baseline_weights or not current_weights or len(baseline_weights) != len(current_weights):
-        return AmenityPSIResult(
-            feature_name=feature_name,
-            psi_score=0.0,
-            js_divergence=0.0,
-            alert_level="degenerate",
-            is_degenerate=True,
-            reason_code=ReasonCode.EMPTY_SLICE,
-        )
+def psi_score(baseline: Sequence[float], current: Sequence[float], eps_floor: float) -> float:
+    p = _safe_distribution(baseline, eps_floor)
+    q = _safe_distribution(current, eps_floor)
+    if p is None or q is None:
+        return 0.0
+    return sum((qi - pi) * math.log(qi / pi) for pi, qi in zip(p, q))
 
-    p_dist = _normalize_distribution(baseline_weights, eps_floor)
-    q_dist = _normalize_distribution(current_weights, eps_floor)
-    if p_dist is None or q_dist is None:
-        return AmenityPSIResult(
-            feature_name=feature_name,
-            psi_score=0.0,
-            js_divergence=0.0,
-            alert_level="degenerate",
-            is_degenerate=True,
-            reason_code=ReasonCode.EMPTY_SLICE,
-        )
 
-    psi_total = 0.0
-    js_total = 0.0
-    details: list[AmenityPSIBucketDetail] = []
-    for idx, (p_i, q_i) in enumerate(zip(p_dist, q_dist)):
-        contrib = (q_i - p_i) * math.log(q_i / p_i)
-        psi_total += contrib
-        m_i = 0.5 * (p_i + q_i)
-        js_total += 0.5 * (p_i * math.log(p_i / m_i) + q_i * math.log(q_i / m_i))
-        details.append(
-            AmenityPSIBucketDetail(
-                bucket_index=idx,
-                baseline_prob=round(p_i, 8),
-                current_prob=round(q_i, 8),
-                psi_contribution=round(contrib, 8),
+def js_divergence(baseline: Sequence[float], current: Sequence[float], eps_floor: float) -> float:
+    p = _safe_distribution(baseline, eps_floor)
+    q = _safe_distribution(current, eps_floor)
+    if p is None or q is None:
+        return 0.0
+    m = [(pi + qi) / 2.0 for pi, qi in zip(p, q)]
+
+    def kl(a: Sequence[float], b: Sequence[float]) -> float:
+        return sum(ai * math.log(ai / bi) for ai, bi in zip(a, b) if ai > 0.0)
+
+    return 0.5 * (kl(p, m) + kl(q, m))
+
+
+def average_precision(y_true: Sequence[int], y_score: Sequence[float]) -> float:
+    """Stepwise average precision over score-ranked samples."""
+    pairs = sorted(
+        ((float(score), int(label)) for label, score in zip(y_true, y_score)),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    positives = sum(label for _, label in pairs)
+    if positives == 0:
+        return 0.0
+    hits = 0
+    precision_sum = 0.0
+    for rank, (_, label) in enumerate(pairs, start=1):
+        if label == 1:
+            hits += 1
+            precision_sum += hits / rank
+    return precision_sum / positives
+
+
+class AmenityPSIDetectorService:
+    """Stateless PSI/JS drift detector and safe slice evaluator."""
+
+    def __init__(
+        self,
+        eps_floor: float = 1e-6,
+        warn_threshold: float = 0.15,
+        alert_threshold: float = 0.25,
+    ) -> None:
+        self.eps_floor = float(eps_floor)
+        self.warn_threshold = float(warn_threshold)
+        self.alert_threshold = float(alert_threshold)
+
+    def check_feature_psi(
+        self,
+        feature_name: str,
+        baseline_buckets: Sequence[float],
+        current_buckets: Sequence[float],
+    ) -> PSIResult:
+        if (
+            not baseline_buckets
+            or not current_buckets
+            or sum(float(b) for b in baseline_buckets) <= 0.0
+            or sum(float(b) for b in current_buckets) <= 0.0
+        ):
+            return PSIResult(
+                feature_name=feature_name,
+                psi_score=0.0,
+                js_divergence=0.0,
+                alert_level="degenerate",
+                is_degenerate=True,
+                reason_code=ReasonCode.EMPTY_SLICE,
             )
-        )
-
-    if psi_total >= alert_threshold:
-        level = "alert"
-    elif psi_total >= warn_threshold:
-        level = "warn"
-    else:
-        level = "ok"
-
-    return AmenityPSIResult(
-        feature_name=feature_name,
-        psi_score=round(psi_total, 8),
-        js_divergence=round(js_total, 8),
-        alert_level=level,
-        is_degenerate=False,
-        reason_code=ReasonCode.OK,
-        bucket_details=tuple(details),
-    )
-
-
-def compute_safe_pr_auc(y_true: Sequence[int], y_score: Sequence[float]) -> float:
-    """Compute step-wise Precision-Recall AUC safely; returns 0.0 when pos_count == 0."""
-    n = len(y_true)
-    if n == 0 or n != len(y_score):
-        return 0.0
-    total_pos = sum(1 for y in y_true if int(y) > 0)
-    if total_pos == 0:
-        return 0.0
-
-    paired = sorted(
-        zip(y_score, y_true),
-        key=lambda item: (-float(item[0]), -int(item[1])),
-    )
-    tp = 0
-    fp = 0
-    prev_recall = 0.0
-    pr_auc = 0.0
-    for _, label in paired:
-        if int(label) > 0:
-            tp += 1
+        psi = psi_score(baseline_buckets, current_buckets, self.eps_floor)
+        js = js_divergence(baseline_buckets, current_buckets, self.eps_floor)
+        if psi >= self.alert_threshold:
+            level = "alert"
+        elif psi >= self.warn_threshold:
+            level = "warn"
         else:
-            fp += 1
-        precision = tp / (tp + fp)
-        recall = tp / total_pos
-        pr_auc += (recall - prev_recall) * precision
-        prev_recall = recall
-    return round(pr_auc, 10)
-
-
-def evaluate_slice_safe(
-    slice_name: str,
-    y_true: Sequence[int],
-    y_score: Sequence[float],
-    threshold: float = 0.5,
-) -> SliceMetricReport:
-    """Evaluate precision, recall, F1, and PR-AUC safely on empty or all-negative slices."""
-    if len(y_true) != len(y_score):
-        raise ValueError(f"Mismatched slice lengths for {slice_name}: {len(y_true)} vs {len(y_score)}")
-
-    total = len(y_true)
-    if total == 0:
-        return SliceMetricReport(
-            slice_name=slice_name,
-            total_samples=0,
-            positive_count=0,
-            negative_count=0,
-            precision=0.0,
-            recall=0.0,
-            f1=0.0,
-            pr_auc=0.0,
-            raw_accuracy=0.0,
-            is_degenerate=True,
-            reason_code=ReasonCode.EMPTY_SLICE,
+            level = "ok"
+        return PSIResult(
+            feature_name=feature_name,
+            psi_score=psi,
+            js_divergence=js,
+            alert_level=level,
+            is_degenerate=False,
+            reason_code=ReasonCode.OK,
         )
 
-    pos_cnt = sum(1 for y in y_true if int(y) > 0)
-    neg_cnt = total - pos_cnt
+    def evaluate_slice(
+        self,
+        slice_name: str,
+        y_true: Sequence[int],
+        y_score: Sequence[float] | None = None,
+        threshold: float = 0.5,
+    ) -> SliceEvaluation:
+        scores = list(y_score) if y_score is not None else []
+        labels = [int(v) for v in y_true]
+        n = len(labels)
+        if n == 0:
+            return SliceEvaluation(
+                slice_name=slice_name,
+                total_samples=0,
+                positive_count=0,
+                negative_count=0,
+                raw_accuracy=0.0,
+                precision=0.0,
+                recall=0.0,
+                f1=0.0,
+                pr_auc=0.0,
+                is_degenerate=True,
+                reason_code=ReasonCode.EMPTY_SLICE,
+                threshold=threshold,
+            )
+        positives = sum(1 for label in labels if label == 1)
+        negatives = n - positives
+        if negatives == 0:
+            return SliceEvaluation(
+                slice_name=slice_name,
+                total_samples=n,
+                positive_count=positives,
+                negative_count=0,
+                raw_accuracy=positives / n,
+                precision=1.0 if positives else 0.0,
+                recall=1.0 if positives else 0.0,
+                f1=1.0 if positives else 0.0,
+                pr_auc=1.0 if positives else 0.0,
+                is_degenerate=True,
+                reason_code=ReasonCode.SINGLE_CLASS_DEGENERATE,
+                threshold=threshold,
+            )
+        if positives == 0:
+            correct = sum(1 for score in scores if float(score) < threshold)
+            return SliceEvaluation(
+                slice_name=slice_name,
+                total_samples=n,
+                positive_count=0,
+                negative_count=negatives,
+                raw_accuracy=correct / n,
+                precision=0.0,
+                recall=0.0,
+                f1=0.0,
+                pr_auc=0.0,
+                is_degenerate=True,
+                reason_code=ReasonCode.ALL_NEGATIVE_BUCKET,
+                threshold=threshold,
+            )
 
-    tp = fp = tn = fn = 0
-    for y, s in zip(y_true, y_score):
-        pred = 1 if float(s) >= threshold else 0
-        actual = 1 if int(y) > 0 else 0
-        if pred == 1 and actual == 1:
-            tp += 1
-        elif pred == 1 and actual == 0:
-            fp += 1
-        elif pred == 0 and actual == 0:
-            tn += 1
-        else:
-            fn += 1
-
-    raw_acc = (tp + tn) / total
-    if pos_cnt == 0:
-        # All-negative slice: precision/recall/F1/PR-AUC cannot be meaningfully elevated
-        return SliceMetricReport(
+        predictions = [1 if float(score) >= threshold else 0 for score in scores]
+        tp = sum(1 for pred, label in zip(predictions, labels) if pred == 1 and label == 1)
+        tn = sum(1 for pred, label in zip(predictions, labels) if pred == 0 and label == 0)
+        fp = sum(1 for pred, label in zip(predictions, labels) if pred == 1 and label == 0)
+        fn = sum(1 for pred, label in zip(predictions, labels) if pred == 0 and label == 1)
+        accuracy = (tp + tn) / n
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+        pr_auc = average_precision(labels, scores)
+        return SliceEvaluation(
             slice_name=slice_name,
-            total_samples=total,
-            positive_count=0,
-            negative_count=neg_cnt,
-            precision=0.0,
-            recall=0.0,
-            f1=0.0,
-            pr_auc=0.0,
-            raw_accuracy=round(raw_acc, 8),
-            is_degenerate=True,
-            reason_code=ReasonCode.ALL_NEGATIVE_BUCKET,
+            total_samples=n,
+            positive_count=positives,
+            negative_count=negatives,
+            raw_accuracy=accuracy,
+            precision=precision,
+            recall=recall,
+            f1=f1,
+            pr_auc=pr_auc,
+            is_degenerate=False,
+            reason_code=ReasonCode.OK,
+            threshold=threshold,
         )
 
-    precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
-    recall = (tp / (tp + fn)) if (tp + fn) > 0 else 0.0
-    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0.0 else 0.0
-    pr_auc = compute_safe_pr_auc(y_true, y_score)
-    is_single_class = neg_cnt == 0
-    reason = ReasonCode.SINGLE_CLASS_DEGENERATE if is_single_class else ReasonCode.OK
+    def evaluate_drift_and_slices(
+        self,
+        baseline_buckets: Mapping[str, Sequence[float]],
+        current_buckets: Mapping[str, Sequence[float]],
+        slices: Mapping[str, Mapping[str, Any]] | None = None,
+        threshold: float = 0.5,
+    ) -> DriftSummary:
+        feature_results: list[PSIResult] = []
+        alert_features: list[str] = []
+        for feature_name in sorted(set(baseline_buckets) | set(current_buckets)):
+            result = self.check_feature_psi(
+                feature_name,
+                baseline_buckets.get(feature_name, ()),
+                current_buckets.get(feature_name, ()),
+            )
+            feature_results.append(result)
+            if result.alert_level == "alert":
+                alert_features.append(feature_name)
 
-    return SliceMetricReport(
-        slice_name=slice_name,
-        total_samples=total,
-        positive_count=pos_cnt,
-        negative_count=neg_cnt,
-        precision=round(precision, 8),
-        recall=round(recall, 8),
-        f1=round(f1, 8),
-        pr_auc=round(pr_auc, 8),
-        raw_accuracy=round(raw_acc, 8),
-        is_degenerate=is_single_class,
-        reason_code=reason,
-    )
+        slice_reports: list[SliceEvaluation] = []
+        empty_count = 0
+        all_negative_count = 0
+        single_class_count = 0
+        for slice_name in sorted((slices or {}).keys()):
+            spec = slices[slice_name]
+            report = self.evaluate_slice(
+                slice_name,
+                y_true=spec.get("y_true", []),
+                y_score=spec.get("y_score", []),
+                threshold=float(spec.get("threshold", threshold)),
+            )
+            slice_reports.append(report)
+            if report.reason_code == ReasonCode.EMPTY_SLICE:
+                empty_count += 1
+            elif report.reason_code == ReasonCode.ALL_NEGATIVE_BUCKET:
+                all_negative_count += 1
+            elif report.reason_code == ReasonCode.SINGLE_CLASS_DEGENERATE:
+                single_class_count += 1
+
+        return DriftSummary(
+            feature_results=tuple(feature_results),
+            slice_reports=tuple(slice_reports),
+            alert_features=tuple(alert_features),
+            empty_slice_count=empty_count,
+            all_negative_bucket_count=all_negative_count,
+            single_class_count=single_class_count,
+        )

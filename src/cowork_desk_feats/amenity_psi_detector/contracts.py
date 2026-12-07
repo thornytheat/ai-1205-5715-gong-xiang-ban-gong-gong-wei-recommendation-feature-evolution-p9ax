@@ -1,27 +1,14 @@
-"""Contracts for amenity distribution PSI monitoring and degenerate-slice safe metrics."""
+"""PSI / JS divergence and safe slice evaluation contracts."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any
 
 
 @dataclass(frozen=True)
-class AmenityPSIBucketDetail:
-    """Per-bin PSI contribution for a coworking space amenity feature."""
-
-    bucket_index: int
-    baseline_prob: float
-    current_prob: float
-    psi_contribution: float
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class AmenityPSIResult:
-    """Drift assessment for one coworking space amenity feature."""
+class PSIResult:
+    """Distribution drift result for one feature."""
 
     feature_name: str
     psi_score: float
@@ -29,7 +16,6 @@ class AmenityPSIResult:
     alert_level: str
     is_degenerate: bool
     reason_code: str
-    bucket_details: tuple[AmenityPSIBucketDetail, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -39,49 +25,60 @@ class AmenityPSIResult:
             "alert_level": self.alert_level,
             "is_degenerate": self.is_degenerate,
             "reason_code": self.reason_code,
-            "bucket_details": [b.to_dict() for b in self.bucket_details],
         }
 
 
 @dataclass(frozen=True)
-class SliceMetricReport:
-    """Safe classification/ranking evaluation on a coworking query or park slice."""
+class SliceEvaluation:
+    """Safe classification metrics for one query slice."""
 
     slice_name: str
     total_samples: int
     positive_count: int
     negative_count: int
+    raw_accuracy: float
     precision: float
     recall: float
     f1: float
     pr_auc: float
-    raw_accuracy: float
     is_degenerate: bool
     reason_code: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(frozen=True)
-class AmenityDriftSummary:
-    """Aggregated PSI drift and multi-slice safe evaluation report."""
-
-    feature_reports: tuple[AmenityPSIResult, ...]
-    slice_reports: tuple[SliceMetricReport, ...]
-    macro_f1: float
-    macro_pr_auc: float
-    empty_slice_count: int
-    all_negative_bucket_count: int
-    alert_features: tuple[str, ...]
+    threshold: float = 0.5
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "feature_reports": [f.to_dict() for f in self.feature_reports],
-            "slice_reports": [s.to_dict() for s in self.slice_reports],
-            "macro_f1": self.macro_f1,
-            "macro_pr_auc": self.macro_pr_auc,
+            "slice_name": self.slice_name,
+            "total_samples": self.total_samples,
+            "positive_count": self.positive_count,
+            "negative_count": self.negative_count,
+            "raw_accuracy": self.raw_accuracy,
+            "precision": self.precision,
+            "recall": self.recall,
+            "f1": self.f1,
+            "pr_auc": self.pr_auc,
+            "is_degenerate": self.is_degenerate,
+            "reason_code": self.reason_code,
+            "threshold": self.threshold,
+        }
+
+
+@dataclass(frozen=True)
+class DriftSummary:
+    """Aggregated drift and slice report."""
+
+    feature_results: tuple[PSIResult, ...]
+    slice_reports: tuple[SliceEvaluation, ...]
+    alert_features: tuple[str, ...]
+    empty_slice_count: int
+    all_negative_bucket_count: int
+    single_class_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "feature_results": [r.to_dict() for r in self.feature_results],
+            "slice_reports": [r.to_dict() for r in self.slice_reports],
+            "alert_features": list(self.alert_features),
             "empty_slice_count": self.empty_slice_count,
             "all_negative_bucket_count": self.all_negative_bucket_count,
-            "alert_features": list(self.alert_features),
+            "single_class_count": self.single_class_count,
         }

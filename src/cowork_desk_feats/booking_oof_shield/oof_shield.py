@@ -1,22 +1,27 @@
-"""Out-Of-Fold team booking target encoding and strict temporal cutoff enforcement."""
+"""Deterministic grouped out-of-fold encoding with temporal leakage protection."""
 
 from __future__ import annotations
 
 import hashlib
+from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Iterable
+from pathlib import Path
+from typing import Any, Sequence
 
-from cowork_desk_feats.booking_oof_shield.contracts import (
-    BookingEncodedSample,
-    BookingEventRecord,
-    LeakageViolation,
-    OOFShieldReport,
+from cowork_desk_feats.core.hub_sqlite import (
+    LeakageGuardError,
+    ReasonCode,
 )
-from cowork_desk_feats.core.hub_sqlite import LeakageGuardError, ReasonCode
+from cowork_desk_feats.booking_oof_shield.contracts import (
+    BookingEventRecord,
+    EncodedSample,
+    OOFEncodingReport,
+)
 
 
-def _parse_utc(ts: str) -> datetime:
-    text = ts.strip()
+def parse_ts_utc(value: str) -> datetime:
+    """Parse RFC3339 (Z or offset) into an aware UTC datetime."""
+    text = value.strip()
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     dt = datetime.fromisoformat(text)
@@ -25,174 +30,185 @@ def _parse_utc(ts: str) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def deterministic_group_fold(group_key: str, num_folds: int, seed: int) -> int:
-    """Assign a deterministic fold index grouped by team_id to prevent same-team bleed."""
-    if num_folds < 2:
-        raise ValueError(f"num_folds must be >= 2 for OOF encoding, got {num_folds}")
-    digest = hashlib.sha256(f"{seed}:{group_key}".encode("utf-8")).hexdigest()
-    return int(digest[:12], 16) % num_folds
+def deterministic_fold(seed: int, team_id: str, num_folds: int) -> int:
+    """f(team_id) = int(SHA256(seed || team_id)[:12], 16) mod K."""
+    digest = hashlib.sha256(f"{seed}||{team_id}".encode("utf-8")).hexdigest()[:12]
+    return int(digest, 16) % num_folds
 
 
-def _smoothed_rate(pos: int, cnt: int, global_prior: float, smoothing: float) -> float:
-    denom = cnt + smoothing
-    if denom <= 0.0:
-        return global_prior
-    return (pos + smoothing * global_prior) / denom
+class _GroupStat:
+    __slots__ = ("positive", "total")
+
+    def __init__(self) -> None:
+        self.positive = 0
+        self.total = 0
 
 
-def compute_oof_and_temporal_shield(
-    records: Iterable[BookingEventRecord],
-    cutoff_ts: str,
-    num_folds: int = 5,
-    smoothing_weight: float = 8.0,
-    seed: int = 5715,
-    strict_reject_contaminated_fit: bool = False,
-) -> OOFShieldReport:
-    """Fit target statistics strictly on historical train rows and encode out-of-fold."""
-    cutoff_dt = _parse_utc(cutoff_ts)
-    all_records = list(records)
+class _FoldAggregate:
+    """Per-fold totals used to compute the out-of-fold prior."""
 
-    eligible_train: list[tuple[BookingEventRecord, int]] = []
-    violations: list[LeakageViolation] = []
+    __slots__ = ("positive", "total")
 
-    for rec in all_records:
-        rec_dt = _parse_utc(rec.event_ts)
-        is_future = rec_dt >= cutoff_dt
-        is_non_train = rec.split != "train"
+    def __init__(self) -> None:
+        self.positive = 0
+        self.total = 0
 
-        if is_future:
-            violation = LeakageViolation(
-                booking_id=rec.booking_id,
-                split=rec.split,
-                event_ts=rec.event_ts,
-                cutoff_ts=cutoff_ts,
-                reason_code=ReasonCode.FUTURE_BOOKING_LEAKAGE,
-                detail=f"Event timestamp {rec.event_ts} >= cutoff {cutoff_ts}; excluded from fit",
-            )
-            violations.append(violation)
-            if strict_reject_contaminated_fit and rec.split == "train":
-                raise LeakageGuardError(violation.detail, ReasonCode.FUTURE_BOOKING_LEAKAGE)
-            continue
 
-        if is_non_train:
-            violations.append(
-                LeakageViolation(
-                    booking_id=rec.booking_id,
-                    split=rec.split,
-                    event_ts=rec.event_ts,
-                    cutoff_ts=cutoff_ts,
-                    reason_code=ReasonCode.TEST_SPLIT_CONTAMINATION,
-                    detail=f"Split '{rec.split}' excluded from training fit statistics",
-                )
-            )
-            continue
+class BookingOOFShieldService:
+    """Stateless OOF encoder; all hashing is seeded and deterministic."""
 
-        fold = deterministic_group_fold(rec.team_id, num_folds=num_folds, seed=seed)
-        eligible_train.append((rec, fold))
+    def __init__(
+        self,
+        num_folds: int = 5,
+        smoothing_weight: float = 8.0,
+        seed: int = 5715,
+    ) -> None:
+        if num_folds < 2:
+            raise ValueError("num_folds must be >= 2")
+        self.num_folds = num_folds
+        self.smoothing_weight = float(smoothing_weight)
+        self.seed = int(seed)
 
-    # Global prior computed strictly from eligible historical train rows
-    total_train_cnt = len(eligible_train)
-    total_train_pos = sum(1 for rec, _ in eligible_train if rec.converted > 0)
-    global_prior = (total_train_pos / total_train_cnt) if total_train_cnt > 0 else 0.5
+    def encode_bookings(
+        self,
+        records: Sequence[BookingEventRecord] | Sequence[dict[str, Any]],
+        cutoff_ts: str,
+        strict_reject_contaminated_fit: bool = False,
+    ) -> OOFEncodingReport:
+        rows = [
+            r if isinstance(r, BookingEventRecord) else BookingEventRecord.from_dict(r)
+            for r in records
+        ]
+        cutoff = parse_ts_utc(cutoff_ts)
 
-    # Per-fold global, team, and park accumulators
-    fold_tot_cnt: dict[int, int] = {}
-    fold_tot_pos: dict[int, int] = {}
-    fold_tot_seats: dict[int, int] = {}
+        fit_rows: list[BookingEventRecord] = []
+        violations: list[EncodedSample] = []
+        # The fit window is defined by split=train AND event_ts < cutoff; every
+        # row outside that window is blocked from contributing any statistic.
+        for row in rows:
+            if row.split == "train" and parse_ts_utc(row.event_ts) >= cutoff:
+                sample = self._blocked_sample(row)
+                violations.append(sample)
+                if strict_reject_contaminated_fit:
+                    raise LeakageGuardError(
+                        f"Contaminated fit row {row.booking_id} at {row.event_ts}",
+                    )
+                continue
+            if row.split == "train":
+                fit_rows.append(row)
 
-    team_tot: dict[str, tuple[int, int, int]] = {}
-    team_by_fold: dict[tuple[str, int], tuple[int, int, int]] = {}
-    park_tot: dict[str, tuple[int, int]] = {}
-    park_by_fold: dict[tuple[str, int], tuple[int, int]] = {}
+        fold_of_team: dict[str, int] = {
+            row.team_id: deterministic_fold(self.seed, row.team_id, self.num_folds)
+            for row in rows
+        }
 
-    for rec, fold in eligible_train:
-        pos = 1 if rec.converted > 0 else 0
-        seats = max(0, int(rec.seat_count))
+        # Fold-level priors over the clean fit set.
+        fold_agg = {fold: _FoldAggregate() for fold in range(self.num_folds)}
+        # (group_key, fold) -> stats over fit rows in that fold.
+        team_stats: dict[tuple[str, int], _GroupStat] = defaultdict(_GroupStat)
+        park_stats: dict[tuple[str, int], _GroupStat] = defaultdict(_GroupStat)
+        total_positive = 0
+        for row in fit_rows:
+            fold = fold_of_team[row.team_id]
+            label = max(0, min(1, int(row.converted)))
+            total_positive += label
+            fold_agg[fold].positive += label
+            fold_agg[fold].total += 1
+            team_stats[(row.team_id, fold)].positive += label
+            team_stats[(row.team_id, fold)].total += 1
+            park_stats[(row.park_id, fold)].positive += label
+            park_stats[(row.park_id, fold)].total += 1
 
-        fold_tot_cnt[fold] = fold_tot_cnt.get(fold, 0) + 1
-        fold_tot_pos[fold] = fold_tot_pos.get(fold, 0) + pos
-        fold_tot_seats[fold] = fold_tot_seats.get(fold, 0) + seats
+        global_prior = (total_positive / len(fit_rows)) if fit_rows else 0.0
 
-        tc, tp, ts = team_tot.get(rec.team_id, (0, 0, 0))
-        team_tot[rec.team_id] = (tc + 1, tp + pos, ts + seats)
+        def oof_rate(
+            stats: dict[tuple[str, int], _GroupStat],
+            group_key: str,
+            own_fold: int,
+        ) -> float:
+            positive = 0
+            total = 0
+            fold_positive = 0
+            fold_total = 0
+            for fold in range(self.num_folds):
+                if fold == own_fold:
+                    continue
+                stat = stats.get((group_key, fold))
+                if stat is not None:
+                    positive += stat.positive
+                    total += stat.total
+                fold_positive += fold_agg[fold].positive
+                fold_total += fold_agg[fold].total
+            prior = (fold_positive / fold_total) if fold_total > 0 else global_prior
+            m = self.smoothing_weight
+            return (positive + m * prior) / (total + m)
 
-        fc, fp, fs = team_by_fold.get((rec.team_id, fold), (0, 0, 0))
-        team_by_fold[(rec.team_id, fold)] = (fc + 1, fp + pos, fs + seats)
-
-        pc, pp = park_tot.get(rec.park_id, (0, 0))
-        park_tot[rec.park_id] = (pc + 1, pp + pos)
-
-        pfc, pfp = park_by_fold.get((rec.park_id, fold), (0, 0))
-        park_by_fold[(rec.park_id, fold)] = (pfc + 1, pfp + pos)
-
-    encoded: list[BookingEncodedSample] = []
-    for rec in all_records:
-        rec_dt = _parse_utc(rec.event_ts)
-        is_future = rec_dt >= cutoff_dt
-        if rec.split == "train" and not is_future:
-            fold = deterministic_group_fold(rec.team_id, num_folds=num_folds, seed=seed)
-            oof_global_cnt = total_train_cnt - fold_tot_cnt.get(fold, 0)
-            oof_global_pos = total_train_pos - fold_tot_pos.get(fold, 0)
-            oof_prior = (oof_global_pos / oof_global_cnt) if oof_global_cnt > 0 else global_prior
-
-            tc, tp, ts = team_tot.get(rec.team_id, (0, 0, 0))
-            fc, fp, fs = team_by_fold.get((rec.team_id, fold), (0, 0, 0))
-            other_tc, other_tp, other_ts = tc - fc, tp - fp, ts - fs
-
-            pc, pp = park_tot.get(rec.park_id, (0, 0))
-            pfc, pfp = park_by_fold.get((rec.park_id, fold), (0, 0))
-            other_pc, other_pp = pc - pfc, pp - pfp
-
-            team_rate = _smoothed_rate(other_tp, other_tc, oof_prior, smoothing_weight)
-            park_rate = _smoothed_rate(other_pp, other_pc, oof_prior, smoothing_weight)
-            avg_seats = (other_ts / other_tc) if other_tc > 0 else float(rec.seat_count)
-            encoded.append(
-                BookingEncodedSample(
-                    booking_id=rec.booking_id,
-                    team_id=rec.team_id,
-                    park_id=rec.park_id,
-                    split=rec.split,
+        samples: list[EncodedSample] = []
+        blocked_by_id = {v.booking_id: v for v in violations}
+        for row in rows:
+            if row.booking_id in blocked_by_id:
+                samples.append(blocked_by_id[row.booking_id])
+                continue
+            fold = fold_of_team[row.team_id]
+            if row.split == "train":
+                team_rate = oof_rate(team_stats, row.team_id, fold)
+                park_rate = oof_rate(park_stats, row.park_id, fold)
+                reason = ReasonCode.OK
+            else:
+                # Non-train rows never contribute to any fit statistic.
+                team_rate = oof_rate(team_stats, row.team_id, fold)
+                park_rate = oof_rate(park_stats, row.park_id, fold)
+                reason = ReasonCode.TEST_SPLIT_CONTAMINATION
+            samples.append(
+                EncodedSample(
+                    booking_id=row.booking_id,
+                    team_id=row.team_id,
+                    park_id=row.park_id,
+                    split=row.split,
                     fold_id=fold,
-                    team_oof_conv_rate=round(team_rate, 10),
-                    park_oof_conv_rate=round(park_rate, 10),
-                    historical_avg_seats=round(avg_seats, 6),
+                    team_oof_conv_rate=team_rate,
+                    park_oof_conv_rate=park_rate,
                     leakage_blocked=False,
-                    reason_code=ReasonCode.OK,
-                )
-            )
-        else:
-            # Valid/test or post-cutoff inference uses strictly pre-cutoff train priors only
-            tc, tp, ts = team_tot.get(rec.team_id, (0, 0, 0))
-            pc, pp = park_tot.get(rec.park_id, (0, 0))
-            team_rate = _smoothed_rate(tp, tc, global_prior, smoothing_weight)
-            park_rate = _smoothed_rate(pp, pc, global_prior, smoothing_weight)
-            avg_seats = (ts / tc) if tc > 0 else float(rec.seat_count)
-            reason = (
-                ReasonCode.FUTURE_BOOKING_LEAKAGE
-                if is_future
-                else ReasonCode.TEST_SPLIT_CONTAMINATION
-            )
-            encoded.append(
-                BookingEncodedSample(
-                    booking_id=rec.booking_id,
-                    team_id=rec.team_id,
-                    park_id=rec.park_id,
-                    split=rec.split,
-                    fold_id=-1,
-                    team_oof_conv_rate=round(team_rate, 10),
-                    park_oof_conv_rate=round(park_rate, 10),
-                    historical_avg_seats=round(avg_seats, 6),
-                    leakage_blocked=True,
                     reason_code=reason,
+                    event_ts=row.event_ts,
                 )
             )
 
-    return OOFShieldReport(
-        cutoff_ts=cutoff_ts,
-        num_folds=num_folds,
-        global_train_prior=round(global_prior, 10),
-        fit_sample_count=total_train_cnt,
-        blocked_count=len(violations),
-        encoded_samples=tuple(encoded),
-        violations=tuple(violations),
-    )
+        # Any row that cannot enter the fit window (future train OR non-train
+        # split) counts as blocked from the training statistics.
+        blocked_count = len(rows) - len(fit_rows)
+        return OOFEncodingReport(
+            encoded_samples=tuple(samples),
+            fit_sample_count=len(fit_rows),
+            blocked_count=blocked_count,
+            global_train_prior=global_prior,
+            violations=tuple(violations),
+        )
+
+    def _blocked_sample(self, row: BookingEventRecord) -> EncodedSample:
+        fold = deterministic_fold(self.seed, row.team_id, self.num_folds)
+        return EncodedSample(
+            booking_id=row.booking_id,
+            team_id=row.team_id,
+            park_id=row.park_id,
+            split=row.split,
+            fold_id=fold,
+            team_oof_conv_rate=0.0,
+            park_oof_conv_rate=0.0,
+            leakage_blocked=True,
+            reason_code=ReasonCode.FUTURE_BOOKING_LEAKAGE,
+            event_ts=row.event_ts,
+        )
+
+    def audit_leakage(
+        self,
+        records: Sequence[BookingEventRecord] | Sequence[dict[str, Any]],
+        cutoff_ts: str,
+    ) -> dict[str, Any]:
+        """Lightweight audit returning fit and blocked sample counts."""
+        report = self.encode_bookings(records, cutoff_ts=cutoff_ts)
+        return {
+            "fit_sample_count": report.fit_sample_count,
+            "blocked_count": report.blocked_count,
+            "reason_codes": [v.reason_code for v in report.violations],
+        }

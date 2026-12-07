@@ -1,17 +1,21 @@
-"""Batch-invariant coworking vector assembly subpackage."""
+"""Public surface of the batch-invariant vector assembler."""
 
 from cowork_desk_feats.cowork_vector_assembler.contracts import (
-    AssembledBatchPacket,
     AssembledVectorRow,
-    BatchInvarianceCheckResult,
+    BatchParityReport,
     DeskFeatureInputRow,
+    VectorPacket,
 )
-from cowork_desk_feats.cowork_vector_assembler.service import CoworkVectorAssemblerService
+from cowork_desk_feats.cowork_vector_assembler.vector_packer import (
+    CoworkVectorAssemblerService,
+    deterministic_amenity_embedding,
+)
 
 __all__ = [
-    "AssembledBatchPacket",
     "AssembledVectorRow",
-    "BatchInvarianceCheckResult",
+    "BatchParityReport",
     "CoworkVectorAssemblerService",
     "DeskFeatureInputRow",
+    "VectorPacket",
+    "deterministic_amenity_embedding",
 ]

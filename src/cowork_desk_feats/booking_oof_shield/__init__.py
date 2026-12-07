@@ -1,17 +1,15 @@
-"""Booking Out-Of-Fold encoding and temporal leakage guard subpackage."""
+"""Public surface of the booking out-of-fold leakage shield."""
 
 from cowork_desk_feats.booking_oof_shield.contracts import (
-    BookingEncodedSample,
     BookingEventRecord,
-    LeakageViolation,
-    OOFShieldReport,
+    EncodedSample,
+    OOFEncodingReport,
 )
-from cowork_desk_feats.booking_oof_shield.service import BookingOOFShieldService
+from cowork_desk_feats.booking_oof_shield.oof_shield import BookingOOFShieldService
 
 __all__ = [
-    "BookingEncodedSample",
     "BookingEventRecord",
     "BookingOOFShieldService",
-    "LeakageViolation",
-    "OOFShieldReport",
+    "EncodedSample",
+    "OOFEncodingReport",
 ]

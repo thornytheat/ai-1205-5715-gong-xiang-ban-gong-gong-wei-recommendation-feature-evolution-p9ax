@@ -1,0 +1,409 @@
+{
+  "generated_at": "2026-12-07T02:24:49+00:00",
+  "active_generation": {
+    "generation_id": "gen_v2_unified_desk",
+    "view_family": "cowork_desk_rank",
+    "schema_version": 2,
+    "effective_from": "2026-11-15T00:00:00Z",
+    "effective_until": null,
+    "slots": [
+      {
+        "name": "hot_desk_occupancy_ratio",
+        "default_value": 0.5,
+        "unit": "ratio",
+        "dtype": "float64"
+      },
+      {
+        "name": "phone_booth_density",
+        "default_value": 0.04,
+        "unit": "per_desk",
+        "dtype": "float64"
+      },
+      {
+        "name": "fiber_bandwidth_log_score",
+        "default_value": 0.96,
+        "unit": "log_unit",
+        "dtype": "float64"
+      },
+      {
+        "name": "team_rebook_affinity",
+        "default_value": 0.25,
+        "unit": "ratio",
+        "dtype": "float64"
+      }
+    ],
+    "bridge_rules": [],
+    "parent_generation_id": "gen_v1_legacy_desk",
+    "generation_hash": "1de9992e666518099d4c2f07453916a925147bc04cb0b1689b67fb4d98123281",
+    "optimistic_ver": 2
+  },
+  "ranking_readiness": {
+    "vector_count": 14,
+    "output_dim": 13,
+    "feature_names": [
+      "hot_desk_occupancy_ratio",
+      "phone_booth_density",
+      "fiber_bandwidth_log_score",
+      "team_rebook_affinity",
+      "masked_numeric_mean",
+      "oof_team_conv_prior",
+      "cold_park_ctr",
+      "amenity_pool_0",
+      "amenity_pool_1",
+      "amenity_pool_2",
+      "amenity_pool_3",
+      "amenity_pool_4",
+      "amenity_pool_5"
+    ],
+    "batch_invariance": {
+      "passed": true,
+      "batch_size": 8,
+      "max_abs_diff": 0.0,
+      "tolerance": 1e-06,
+      "reason_code": "BATCH_INVARIANCE_VERIFIED"
+    },
+    "all_vectors_finite": true
+  },
+  "cross_generation_bridge": {
+    "bridged_count": 14,
+    "rows": [
+      {
+        "row_id": "bk_1001",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1002",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1003",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1004",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1005",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1006",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1007",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1008",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1009",
+        "source_generation": "gen_v1_legacy_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1010",
+        "source_generation": "gen_v2_unified_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1011",
+        "source_generation": "gen_v2_unified_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1012",
+        "source_generation": "gen_v2_unified_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1013",
+        "source_generation": "gen_v2_unified_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      },
+      {
+        "row_id": "bk_1014",
+        "source_generation": "gen_v2_unified_desk",
+        "missing_slots": [],
+        "applied_rules": [
+          "hot_desk_occupancy_ratio",
+          "phone_booth_density",
+          "fiber_bandwidth_log_score",
+          "team_rebook_affinity"
+        ]
+      }
+    ]
+  },
+  "leakage_shield": {
+    "fit_sample_count": 12,
+    "blocked_count": 2,
+    "global_train_prior": 0.5833333333333334,
+    "violations": []
+  },
+  "density_normalization": {
+    "cache_hit": false,
+    "collapsed_metrics": [],
+    "stats_by_metric": {
+      "hot_desk_occupancy_ratio": {
+        "metric_name": "hot_desk_occupancy_ratio",
+        "count": 14,
+        "mean": 0.6399999999999999,
+        "variance": 0.028485714285714274,
+        "std_safe": 0.1687771438486689,
+        "is_zero_variance": false,
+        "reason_code": "OK",
+        "eps": 1e-08,
+        "zero_var_threshold": 1e-12
+      },
+      "phone_booth_density": {
+        "metric_name": "phone_booth_density",
+        "count": 14,
+        "mean": 0.054785714285714285,
+        "variance": 0.00020673979591836732,
+        "std_safe": 0.014378796747932954,
+        "is_zero_variance": false,
+        "reason_code": "OK",
+        "eps": 1e-08,
+        "zero_var_threshold": 1e-12
+      },
+      "fiber_bandwidth_log_score": {
+        "metric_name": "fiber_bandwidth_log_score",
+        "count": 14,
+        "mean": 1.0139416808730097,
+        "variance": 0.0037245333595931004,
+        "std_safe": 0.06102903702003744,
+        "is_zero_variance": false,
+        "reason_code": "OK",
+        "eps": 1e-08,
+        "zero_var_threshold": 1e-12
+      },
+      "team_rebook_affinity": {
+        "metric_name": "team_rebook_affinity",
+        "count": 14,
+        "mean": 0.4821428571428571,
+        "variance": 0.032073979591836735,
+        "std_safe": 0.17909212599061058,
+        "is_zero_variance": false,
+        "reason_code": "OK",
+        "eps": 1e-08,
+        "zero_var_threshold": 1e-12
+      }
+    }
+  },
+  "amenity_drift": {
+    "feature_results": [
+      {
+        "feature_name": "monitor_4k_ratio",
+        "psi_score": 0.33866765643497243,
+        "js_divergence": 0.04122228507753041,
+        "alert_level": "alert",
+        "is_degenerate": false,
+        "reason_code": "OK"
+      },
+      {
+        "feature_name": "phone_booth_density",
+        "psi_score": 0.06503487414784612,
+        "js_divergence": 0.008095829430091551,
+        "alert_level": "ok",
+        "is_degenerate": false,
+        "reason_code": "OK"
+      }
+    ],
+    "slice_reports": [],
+    "alert_features": [
+      "monitor_4k_ratio"
+    ],
+    "empty_slice_count": 0,
+    "all_negative_bucket_count": 0,
+    "single_class_count": 0
+  },
+  "cold_park_decisions": {
+    "park_sh_lingang_new": {
+      "park_id": "park_sh_lingang_new",
+      "fallback_tier": "ANCHOR_PARK_BRIDGED",
+      "reason_code": "COLD_PARK_BRIDGED",
+      "estimated_ctr": 0.24415333662519456,
+      "calibrated_confidence": 0.8166665814600186,
+      "ood_distance": 0.6962222957150215,
+      "is_ood": false,
+      "anchors": [
+        {
+          "park_id": "park_sz_nanshan_03",
+          "cosine_similarity": 0.48557035431737117,
+          "softmax_weight": 0.4434603902780751,
+          "historical_ctr": 0.289
+        },
+        {
+          "park_id": "park_cd_high_05",
+          "cosine_similarity": 0.44219199131558334,
+          "softmax_weight": 0.39919452053021,
+          "historical_ctr": 0.194
+        },
+        {
+          "park_id": "park_sh_zhangjiang_01",
+          "cosine_similarity": 0.05815143689687133,
+          "softmax_weight": 0.1573450891917149,
+          "historical_ctr": 0.245
+        }
+      ]
+    },
+    "park_nj_jiangbei_new": {
+      "park_id": "park_nj_jiangbei_new",
+      "fallback_tier": "ANCHOR_PARK_BRIDGED",
+      "reason_code": "COLD_PARK_BRIDGED",
+      "estimated_ctr": 0.17598728487537532,
+      "calibrated_confidence": 0.9358231745319446,
+      "ood_distance": 1.1934504537300936,
+      "is_ood": false,
+      "anchors": [
+        {
+          "park_id": "park_hz_future_04",
+          "cosine_similarity": 0.8795286073432531,
+          "softmax_weight": 0.5874882174219342,
+          "historical_ctr": 0.162
+        },
+        {
+          "park_id": "park_cd_high_05",
+          "cosine_similarity": 0.6995088088731846,
+          "softmax_weight": 0.3797239562081826,
+          "historical_ctr": 0.194
+        },
+        {
+          "park_id": "park_bj_wangjing_02",
+          "cosine_similarity": -0.31086343524660354,
+          "softmax_weight": 0.03278782636988319,
+          "historical_ctr": 0.218
+        }
+      ]
+    }
+  },
+  "mature_park_direct_ctr_checks": [
+    {
+      "park_id": "park_sh_zhangjiang_01",
+      "tier": "WARM_PARK_DIRECT",
+      "uses_measured_ctr": true
+    },
+    {
+      "park_id": "park_bj_wangjing_02",
+      "tier": "WARM_PARK_DIRECT",
+      "uses_measured_ctr": true
+    },
+    {
+      "park_id": "park_sz_nanshan_03",
+      "tier": "WARM_PARK_DIRECT",
+      "uses_measured_ctr": true
+    },
+    {
+      "park_id": "park_hz_future_04",
+      "tier": "WARM_PARK_DIRECT",
+      "uses_measured_ctr": true
+    },
+    {
+      "park_id": "park_cd_high_05",
+      "tier": "WARM_PARK_DIRECT",
+      "uses_measured_ctr": true
+    }
+  ],
+  "global_prior_ctr": 0.22160000000000002,
+  "cache_reconciliation": {
+    "view_family": "cowork_desk_rank",
+    "active_generation_id": "gen_v2_unified_desk",
+    "active_generation_hash": "1de9992e666518099d4c2f07453916a925147bc04cb0b1689b67fb4d98123281",
+    "optimistic_ver": 2,
+    "total_cache_entries": 5,
+    "obsolete_valid_entries": 0,
+    "stale_entries": 2,
+    "is_consistent": true,
+    "reason_code": "GENERATION_RECONCILED",
+    "repaired": false
+  }
+}

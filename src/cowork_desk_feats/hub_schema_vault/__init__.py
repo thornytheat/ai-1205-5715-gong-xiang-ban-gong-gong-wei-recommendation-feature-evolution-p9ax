@@ -1,23 +1,19 @@
-"""Feature-view generation registry and cross-generation bridging subpackage."""
+"""Public surface of the feature-view generation vault."""
 
 from cowork_desk_feats.hub_schema_vault.contracts import (
-    BridgedFeatureFrame,
+    BridgeResult,
     BridgeTransformRule,
     FeatureSlotSpec,
     FeatureViewGeneration,
-    GenerationSummary,
-    ViewActivationReceipt,
-    WindowConflictReport,
+    SwitchReceipt,
 )
 from cowork_desk_feats.hub_schema_vault.service import HubSchemaVaultService
 
 __all__ = [
-    "BridgedFeatureFrame",
+    "BridgeResult",
     "BridgeTransformRule",
     "FeatureSlotSpec",
     "FeatureViewGeneration",
-    "GenerationSummary",
     "HubSchemaVaultService",
-    "ViewActivationReceipt",
-    "WindowConflictReport",
+    "SwitchReceipt",
 ]
